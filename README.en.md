@@ -95,7 +95,7 @@ jwt-rust/
 cargo test --all-features
 ```
 
-**All 134 test cases pass** (93 core and storage unit tests + 40 integration tests for the eight framework adapters + 1 doc test; 1 further rocket usage-example doc test is marked `ignored`).
+**All 136 test cases pass** (95 core and storage unit tests + 40 integration tests for the eight framework adapters + 1 doc test; 1 further rocket usage-example doc test is marked `ignored`).
 
 - Core and storage unit tests: configuration loading and defaults, error levels and messages, encode/decode (including iss / aud / leeway / expiry), refresh rotation, blacklist, atomic writes and probabilistic GC across the four storage drivers, except whitelist matching, mascot banner; security negative-path regression locks (tampered signature / algorithm confusion / `alg:"none"` / future nbf / exp-less logout / leeway ceiling / PEM misconfiguration / storage-directory permissions)
 - Framework integration tests: per framework, verify "no token → unified 401 JSON body / valid token passes and payload is retrievable / except whitelist / expired token → 401 with a specific message / **blacklisted token → 401**", and pin down each one's 404 and response-header semantics; e-cat additionally covers the gRPC interceptor with and without a token in the metadata; axum also covers refresh-token misuse and both fail_open branches end to end
@@ -158,21 +158,21 @@ No feature is enabled by default (`default = []`): without a feature only the fr
 |------|------|
 | (none, default) | Framework-agnostic core + plain Rust `Guard` + file storage |
 | `axum` | axum adapter (`JwtLayer`, a tower Layer) |
-| `actix` | actix-web adapter (`Jwt`, a Transform middleware) |
+| `actix` | actix-web adapter (`Jwt`, a Transform middleware; requires rustc ≥ 1.89) |
 | `rocket` | rocket adapter (`JwtGuard` request guard + `jwt_unauthorized` catcher) |
 | `poem` | poem adapter (`JwtMiddleware`) |
-| `salvo` | salvo adapter (`JwtHoop`) |
+| `salvo` | salvo adapter (`JwtHoop`; requires rustc ≥ 1.94) |
 | `warp` | warp adapter (`with_jwt` filter + `JwtRejection`) |
 | `bee-rust` | bee-rust adapter (`JwtFilter`, `bee_router::Filter`) |
 | `ecat` | e-cat HTTP adapter (tower Layer, reusing the axum adapter kit) |
 | `ecat-grpc` | e-cat gRPC interceptor (`JwtInterceptor`, includes `ecat`) |
 | `redis` | Redis blacklist driver |
-| `database` | SQLite blacklist driver (rusqlite, bundled) |
+| `database` | SQLite blacklist driver (rusqlite, bundled; requires rustc ≥ 1.89) |
 | `memcached` | Memcached blacklist driver |
 
 **Build requirements**: `jsonwebtoken` 11.x pins the `aws_lc_rs` crypto backend (the `rust_crypto` backend, which has known vulnerabilities, is not selectable), so building needs a C toolchain — `cmake` plus a C compiler / assembler (on Linux usually `build-essential` / `gcc`). This is a build dependency of the crypto backend itself and has nothing to do with whether any framework feature is enabled.
 
-**MSRV**: the core and the remaining features require rustc ≥ 1.88 (`rust-version = "1.88"`, edition 2024); the `salvo` feature requires rustc ≥ 1.94.
+**MSRV**: the core and the remaining features require rustc ≥ 1.88 (`rust-version = "1.88"`, edition 2024); the `actix` and `database` features require rustc ≥ 1.89 (the MSRV of actix-web 4.25 / rusqlite 0.44, adopted to fix dependency security advisories); the `salvo` feature requires rustc ≥ 1.94.
 
 ## Core API
 
@@ -352,7 +352,7 @@ let app = JwtLayer::new(Arc::new(auth)).attach(app);
 
 ### actix-web
 
-**Dependency:** `jwt-rust = { version = "1.0", features = ["actix"] }`
+**Dependency:** `jwt-rust = { version = "1.0", features = ["actix"] }` (requires rustc ≥ 1.89)
 
 ```rust
 use std::sync::Arc;
@@ -394,6 +394,8 @@ let app = App::new()
 ### rocket
 
 **Dependency:** `jwt-rust = { version = "1.0", features = ["rocket"] }`
+
+This crate pulls rocket with `default-features = false` (turning off its default `http2`, avoiding hyper 0.14 → h2 0.3 RUSTSEC-2026-0258); if your app needs HTTP/2, enable `http2` explicitly on your own rocket dependency.
 
 The rocket convention is "attach the guard per route": simply don't attach `JwtGuard` to public routes, and that is exactly what the `except` list means under rocket (an `except` path that does have the guard attached raises an explicit 500 usage error).
 
@@ -704,8 +706,8 @@ If a storage type is configured but its feature is not enabled (say `JWT_STORAGE
 
 - `file`: `{path}/{key}.json` containing `{jti, expire_time, created_at}`; atomic writes (temp file + rename), delete-on-expiry, probabilistic GC, and `cleanup` reclaiming both expired entries and temp files left behind by crashed writes; a non-hex `jti` is transcribed to a hex filename (ruling out path traversal); a **pre-existing** directory must not be writable by group/other (otherwise assembly reports a Storage error — prevents another user on a shared host from pre-creating the directory and deleting/forging entries); freshly created directories are 0700
 - `redis`: `SETEX` to write, `EXISTS` to query; key = prefix + sanitized jti; only the first entry of `servers` is used, falling back to `127.0.0.1:6379` when unset; lazy connections with 1-second connect and read/write timeouts (a SYN blackhole or half-open connection cannot block indefinitely), cleared on error and rebuilt next time; `cleanup` is empty (Redis expires automatically)
-- `database`: SQLite (rusqlite, compiled bundled); writes are idempotent upserts (`INSERT … ON CONFLICT(jti) DO UPDATE`); table names are whitelist-validated (`[A-Za-z_][A-Za-z0-9_]*`). **Limitation**: v1 is SQLite only — a single-node file database, not a networked database; MySQL / PostgreSQL and the like just implement the `TokenStorage` trait to plug in
-- `memcached`: `set` to write, a read to query; each `servers` entry gets its own connection pool (pool size 4, 1-second pool budget, concurrent read path) and keys are routed to servers by deterministic hashing — **one dead server is dropped on its own while the rest keep serving** (health-first degradation; older versions were all-or-nothing; keys held by a dropped server stay invisible until it recovers), and only when every server is unreachable does it report a Storage error; falls back to `127.0.0.1:11211` when unset; TTLs beyond 30 days are written as absolute timestamps (the protocol pitfall fixed); key rules as for redis; `cleanup` is empty
+- `database`: SQLite (rusqlite 0.44, compiled bundled; requires rustc ≥ 1.89); writes are idempotent upserts (`INSERT … ON CONFLICT(jti) DO UPDATE`); table names are whitelist-validated (`[A-Za-z_][A-Za-z0-9_]*`). **Limitation**: v1 is SQLite only — a single-node file database, not a networked database; MySQL / PostgreSQL and the like just implement the `TokenStorage` trait to plug in
+- `memcached`: `set` to write, a read to query; each `servers` entry gets its own connection pool (pool size 4, 1-second pool budget, concurrent read path) and keys are routed to servers by rendezvous (HRW) hashing — **one dead server is dropped on its own while the rest keep serving** (health-first degradation; older versions were all-or-nothing; dropping a server does not move keys held by the remaining healthy servers, while keys that lived on the dropped server stay invisible for the lifetime of this instance — rebuild the driver to recover), and only when every server is unreachable does it report a Storage error; falls back to `127.0.0.1:11211` when unset; TTLs beyond 30 days are written as absolute timestamps (the protocol pitfall fixed); key rules as for redis; `cleanup` is empty
 
 ## Notes
 

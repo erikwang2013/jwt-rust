@@ -2,7 +2,7 @@
 //! Memcached blacklist driver: per-server pools with deterministic key routing
 //! (a single dead server no longer disables the driver; >30d TTL absolute-timestamp quirk preserved).
 
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use super::{TokenStorage, sanitize_key_sha256};
@@ -15,16 +15,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// 每服务器池大小（r2d2 默认 1；配合读锁并发，>1 才有实际并行度）
 const POOL_SIZE: u32 = 4;
 
+/// 已建连的服务器：URL 是路由与剔除的身份键（下标会随并发剔除位移，不能当身份）
+struct Server {
+    url: String,
+    client: memcache::Client,
+}
+
 /// Memcached 黑名单：每服务器独立连接池（惰性构建），按 key 做确定性哈希路由。
 ///
-/// 单台不可达只在构建时告警剔除该池（其余服务器照常服务，下轮调用再尝试重建），
-/// 全部不可达才报 Storage——健康节点继续服务的降级语义。
+/// 单台不可达只在构建或操作失败时告警剔除该池（其余服务器照常服务；剔除在本实例生命周期内
+/// 持续生效，不自动重建），全部不可达才报 Storage——健康节点继续服务的降级语义。
 /// 旧实现把所有服务器塞进单个 Client：任一建连失败即整体构建失败，一台宕机拖垮整个驱动。
 ///
 /// 并发：读路径持读锁执行（多请求可并行命中各自连接池），仅构建/剔除服务器时取写锁。
 pub struct MemcachedTokenStorage {
     urls: Vec<String>,
-    clients: RwLock<Vec<Arc<memcache::Client>>>,
+    clients: RwLock<Vec<Server>>,
     prefix: String,
 }
 
@@ -68,7 +74,7 @@ impl MemcachedTokenStorage {
     /// 探测是否至少一台服务器可达（构建 + version 探活）。
     pub fn is_available(&self) -> bool {
         self.ensure_clients();
-        self.read().iter().any(|c| c.version().is_ok())
+        self.read().iter().any(|s| s.client.version().is_ok())
     }
 
     fn key(&self, jti: &str) -> String {
@@ -87,7 +93,10 @@ impl MemcachedTokenStorage {
         }
         for url in &self.urls {
             match Self::build_client(url) {
-                Ok(c) => guard.push(Arc::new(c)),
+                Ok(client) => guard.push(Server {
+                    url: url.clone(),
+                    client,
+                }),
                 Err(e) => log::warn!("JWT memcached: server {url} unavailable, skipping: {e}"),
             }
         }
@@ -104,7 +113,7 @@ impl MemcachedTokenStorage {
     }
 
     /// 读路径：持读锁执行闭包（多请求可并行；闭包不得回调本类型的其他方法，非重入锁会死锁）。
-    /// 操作失败即剔除当轮对应服务器（下轮按剩余集合重建/路由），错误以 Storage 上抛。
+    /// 操作失败即按 URL 剔除当轮对应服务器，错误以 Storage 上抛。
     fn with_key<T>(
         &self,
         op: &str,
@@ -112,39 +121,37 @@ impl MemcachedTokenStorage {
         f: impl FnOnce(&memcache::Client) -> Result<T, memcache::MemcacheError>,
     ) -> Result<T, JwtError> {
         self.ensure_clients();
-        let (result, idx) = {
+        let (result, url) = {
             let guard = self.read();
-            if guard.is_empty() {
+            let Some(idx) = route(key, guard.iter().map(|s| s.url.as_str())) else {
                 return Err(JwtError::storage(format!(
                     "Memcached connection failed: none of the {} configured server(s) is reachable",
                     self.urls.len()
                 )));
-            }
-            let idx = route_index(key, guard.len());
-            (f(&guard[idx]), idx)
+            };
+            let server = &guard[idx];
+            (f(&server.client), server.url.clone())
         };
         match result {
             Ok(v) => Ok(v),
             Err(e) => {
-                log::warn!("JWT memcached: dropping one server after {op} error: {e}");
-                self.drop_server(idx);
+                log::warn!("JWT memcached: dropping server {url} after {op} error: {e}");
+                self.drop_server(&url);
                 Err(JwtError::storage(format!("Memcached {op} failed: {e}")))
             }
         }
     }
 
-    /// 剔除失败服务器（写锁；索引越界视为已被并发的同类错误剔除）。
-    fn drop_server(&self, idx: usize) {
+    /// 按 URL 身份剔除失败服务器（写锁）：并发失败剔除不同服务器时不会因下标位移误删健康节点。
+    fn drop_server(&self, url: &str) {
         let mut guard = self.write();
-        if idx < guard.len() {
-            guard.remove(idx);
-        }
+        guard.retain(|s| s.url != url);
     }
 
     /// 取读锁；中毒时按 database.rs 先例 clear_poison + 复用连接池：
     /// 坏连接在 checkin/checkout 时经 is_valid 丢弃，可安全复用；
     /// 不 clear_poison 则中毒标志永久残留、每次加锁都走 Err 分支。
-    fn read(&self) -> RwLockReadGuard<'_, Vec<Arc<memcache::Client>>> {
+    fn read(&self) -> RwLockReadGuard<'_, Vec<Server>> {
         match self.clients.read() {
             Ok(g) => g,
             Err(poisoned) => {
@@ -154,7 +161,7 @@ impl MemcachedTokenStorage {
         }
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<memcache::Client>>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Server>> {
         match self.clients.write() {
             Ok(g) => g,
             Err(poisoned) => {
@@ -165,15 +172,23 @@ impl MemcachedTokenStorage {
     }
 }
 
-/// 跨进程稳定的确定性路由（FNV-1a 64）：同一 key 无论重启/何时都落同一服务器，
-/// 黑名单「写哪台读哪台」保持一致；std 的 RandomState 每进程随机，不能用。
-fn route_index(key: &str, n: usize) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+/// 跨进程稳定的确定性路由（FNV-1a 64 + rendezvous/HRW 哈希）：对同一服务器集合，
+/// 同一 key 无论重启/何时都落同一服务器（std 的 RandomState 每进程随机，不能用）；
+/// 剔除一台时只有原本落在该台的 key 重新映射，健康节点承载的 key 路由不变（避免取模重排后
+/// 黑名单读不到已吊销 jti 的 fail-open）。返回权重最大的服务器下标。
+fn route<'a>(key: &str, urls: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut best: Option<(u64, &'a str, usize)> = None;
+    for (i, url) in urls.enumerate() {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.as_bytes().iter().chain(b"\0").chain(url.as_bytes()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if best.is_none_or(|(bh, bu, _)| (h, url) > (bh, bu)) {
+            best = Some((h, url, i));
+        }
     }
-    (h % n as u64) as usize
+    best.map(|(_, _, i)| i)
 }
 
 impl TokenStorage for MemcachedTokenStorage {
@@ -243,9 +258,49 @@ mod tests {
     fn del(s: &MemcachedTokenStorage, jti: &str) {
         let key = s.key(jti);
         let guard = s.read();
-        if let Some(c) = guard.get(route_index(&key, guard.len().max(1))) {
-            let _ = c.delete(&key);
+        if let Some(srv) = route(&key, guard.iter().map(|s| s.url.as_str())).map(|i| &guard[i]) {
+            let _ = srv.client.delete(&key);
         }
+    }
+
+    /// 回归锁：rendezvous 路由在剔除其它服务器时不得移动健康节点承载的 key（旧取模路由会重排）
+    #[test]
+    fn routing_is_stable_when_an_unrelated_server_is_dropped() {
+        let urls = [
+            "memcache://a:11211",
+            "memcache://b:11211",
+            "memcache://c:11211",
+        ];
+        let mut hits = [0usize; 3];
+        for i in 0..300 {
+            let key = format!("jwt_blacklist:{i:032x}");
+            let chosen = route(&key, urls.iter().copied()).unwrap();
+            hits[chosen] += 1;
+            for dropped in (0..3).filter(|&j| j != chosen) {
+                let remaining: Vec<&str> = urls
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != dropped)
+                    .map(|(_, u)| *u)
+                    .collect();
+                let again = route(&key, remaining.iter().copied()).unwrap();
+                assert_eq!(remaining[again], urls[chosen], "key {key} moved after drop");
+            }
+        }
+        assert!(hits.iter().all(|&n| n > 0), "uneven routing: {hits:?}");
+        assert_eq!(route("k", std::iter::empty::<&str>()), None);
+    }
+
+    /// 剔除按 URL 身份匹配：不存在的 URL 为 no-op，存在的 URL 精确移除对应服务器
+    #[test]
+    fn drop_server_matches_by_url_not_index() {
+        let s = svc_or_skip!(storage());
+        let url = s.urls[0].clone();
+        assert_eq!(s.read().len(), 1);
+        s.drop_server("memcache://127.0.0.1:1");
+        assert_eq!(s.read().len(), 1);
+        s.drop_server(&url);
+        assert!(s.read().is_empty());
     }
 
     #[test]

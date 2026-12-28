@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.7] - 2026-12-29
+
+### Security
+
+- 依赖安全更新，`cargo audit` 漏洞与 yanked 依赖清零（此前 14 条漏洞）：
+  - `serde_json` 1.0.151 → 1.0.157（修复 RUSTSEC-2026-0649 / 0650 / 0659）
+  - `url` 2.5.8 → 2.5.9（RUSTSEC-2026-0592）
+  - `cookie` 0.18.2 → 0.18.4（RUSTSEC-2026-0594）；`actix-web` 与 `rocket` 关闭默认 feature（`cookies` / 压缩 / `http2` 等本库适配层用不到），`cookie 0.16`（无修复版本）与 `h2 0.3`（rocket 默认 `http2` 经 hyper 0.14 引入，RUSTSEC-2026-0258）随之退出依赖图，原 `.cargo/audit.toml` 对 RUSTSEC-2026-0258 的 ignore 已移除
+  - `actix-web` 4.15.0 → 4.25.1 / `actix-http` 3.18.12 → 3.25.0（修复 actix-http 6 条与 actix-web 1 条安全公告：请求走私 / 解压炸弹 / Brotli 等，共 7 条）
+  - `rusqlite` 0.40.2 → 0.44.0 / `libsqlite3-sys` 0.38.2 → 0.41.0（bundled SQLite ≥ 3.54，修复 CVE-2026-119375 / RUSTSEC-2026-0459）
+  - `rustix` 1.1.5 → 1.1.7（RUSTSEC-2026-0486）；`pin-project-lite` 0.2.17 → 0.2.19、`serde` / `serde_core` / `serde_derive` 1.0.229 → 1.0.230（yanked 版本更新）
+- 剩余 `cargo audit` 仅 3 条 unmaintained 警告（`chrono` / `chrono-tz` / `chrono-tz-build`），全部来自 dev-dependency `bee_template 1.2.3 → tera 1.20.1`，上游无修复版本、仅测试构建使用，不进入发布包运行时依赖
+
+### Fixed
+
+- **memcached 驱动多服务器路由在单台剔除后 fail-open**：旧路由为 `FNV(key) % n`，剔除一台后其余健康节点承载的键也会重新映射到别的服务器，已吊销 jti 的查询可能落到空节点被当作「未拉黑」放行；改为 rendezvous（HRW）哈希，只有原本落在被剔除服务器上的键受影响，健康节点的键路由不变
+- **memcached 驱动按数组下标剔除失败服务器**：并发剔除不同服务器时下标位移会误删健康节点；改为按服务器 URL 身份匹配
+- **redis 驱动 `with_conn` 残留 `expect("just ensured")`**：改为返回类型化 Storage 错误，库路径不再含该 panic 点
+- `Jwt::blacklist` 文档注释与驱动实际语义对齐（已过期令牌在 ttl ≤ 0 的驱动中跳过落盘，database 驱动写入但不参与查询）
+
+### Changed
+
+- **MSRV 按 feature 说明**：`actix`（actix-web 4.25）与 `database`（rusqlite 0.44）feature 需 rustc ≥ 1.89，这是修复上述安全公告所需上游版本的最低 MSRV（与既有 `salvo` 需 rustc ≥ 1.94 同理）；核心与其余 feature 仍为 rustc ≥ 1.88（`rust-version = "1.88"` 不变）。CI 的 MSRV 1.88 任务与 README（中英）同步排除这两个 feature
+- memcached 驱动文档修正：被剔除服务器在本实例生命周期内不自动重建，恢复需重启或重建驱动（原注释「下轮调用再尝试重建」与实现不符）；README 路由说明同步为 rendezvous 哈希
+
 ## [1.0.6] - 2026-11-07
 
 ### Changed

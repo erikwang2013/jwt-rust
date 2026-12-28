@@ -51,8 +51,8 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
 
-      # Reads .cargo/audit.toml; RUSTSEC-2026-0258 (h2 0.3 via actix/rocket)
-      # is ignored there with the rationale.
+      # Reads .cargo/audit.toml (no vulnerability ignores; only dev-only
+      # unmaintained warnings from bee_template -> tera remain, see CHANGELOG).
       - name: cargo audit
         run: cargo audit
 
@@ -127,9 +127,11 @@ jobs:
       - name: Install cmake
         run: sudo apt-get update && sudo apt-get install -y cmake
 
-      # salvo 1.0.1 requires rustc >= 1.94, so it is excluded from the MSRV
-      # feature set; everything else must build on the declared 1.88.
+      # salvo 1.0.1 requires rustc >= 1.94; actix-web 4.25 and rusqlite 0.44
+      # require rustc >= 1.89 (their last 1.88-compatible releases predate the
+      # security fixes in 1.0.7). Those three features are excluded from the
+      # declared-1.88 feature set; everything else must build on 1.88.
       - name: cargo check (MSRV)
         run: >-
           cargo check --no-default-features
-          --features "redis,database,memcached,axum,actix,rocket,poem,warp,bee-rust,ecat,ecat-grpc"
+          --features "redis,memcached,axum,rocket,poem,warp,bee-rust,ecat,ecat-grpc"

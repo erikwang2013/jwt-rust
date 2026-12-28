@@ -1,6 +1,6 @@
 [package]
 name = "jwt-rust"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2024"
 rust-version = "1.88"
 description = "A framework-agnostic JWT plugin for plain Rust and axum, actix-web, rocket, poem, salvo, warp, bee-rust, e-cat: one core, a request guard or eight native adapters, pluggable blacklist storage (redis / database / file / memcached)."
@@ -21,7 +21,9 @@ all-features = true
 ignored = ["scheduled-thread-pool"]
 
 [dependencies]
-actix-web = { version = "4.15.0", optional = true }
+# default-features = false：压缩与 cookie 支持本库用不到（cookie 0.16 有未修复公告），
+# 同时避开压缩请求体解压面；macros 仅供 tests/ 的 #[actix_web::test] 使用
+actix-web = { version = "4.25.1", optional = true, default-features = false, features = ["macros"] }
 axum = { version = "0.8.9", optional = true }
 base64 = "0.22.1"
 bee_router = { version = "1.2.3", optional = true }
@@ -37,11 +39,14 @@ poem = { version = "3.1.12", optional = true }
 # 只影响编译量/依赖图（SETEX/EXISTS/PING/TTL 等核心命令不受 feature 门控）
 redis = { version = "1.7.1", optional = true, default-features = false }
 regex = "1.13.1"
-rocket = { version = "0.5.1", optional = true }
-rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+# default-features = false：关闭默认 http2（rocket_http/http2 → hyper 0.14 → h2 0.3，后者有 RUSTSEC-2026-0258）；
+# 本库适配层只用守卫与 catcher，不依赖 http2
+rocket = { version = "0.5.1", optional = true, default-features = false }
+# 0.41+ 才带 libsqlite3-sys >= 0.39（SQLite 3.54，修复 CVE-2026-119375）；rusqlite 0.41+ 要求 Rust 1.89
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 salvo = { version = "1.0.1", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.0"
 thiserror = "2.0.21"
 toml = "1.1.6"
@@ -69,6 +74,8 @@ ecat-grpc = ["ecat", "dep:tonic"]
 async-trait = "0.1.92"
 bee_cache = "1.2.3"
 bee_session = "1.2.3"
+# 注：bee_template 1.2.3 → tera 1.20.1 → chrono / chrono-tz 仅剩 cargo audit 的
+# unmaintained 警告（上游无修复版本；仅测试构建，不进入发布包运行时依赖）
 bee_template = "1.2.3"
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5.3", features = ["util"] }

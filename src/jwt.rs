@@ -296,7 +296,8 @@ impl Jwt {
         self.encode(&payload, new_expire)
     }
 
-    /// 将令牌加入黑名单（登出）。已在黑名单或已过期时仍补写记录（幂等）
+    /// 将令牌加入黑名单（登出）。已在黑名单时仍补写记录（幂等）；已过期令牌交由存储 TTL 语义处理
+    /// （ttl ≤ 0 的驱动直接返回 `Ok(true)` 不落盘，database 驱动写入但不参与查询）
     pub fn blacklist(&self, token: &str) -> Result<bool, JwtError> {
         match self.decode_with(token, true) {
             Ok(payload) => {

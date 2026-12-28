@@ -87,7 +87,10 @@ impl RedisTokenStorage {
                 .map_err(|e| JwtError::storage(format!("Redis setup failed: {e}")))?;
             *guard = Some(conn);
         }
-        let result = f(guard.as_mut().expect("just ensured"));
+        let Some(conn) = guard.as_mut() else {
+            return Err(JwtError::storage("Redis connection unavailable"));
+        };
+        let result = f(conn);
         if result.is_err() {
             *guard = None; // 出错置空，下次调用重建连接
         }

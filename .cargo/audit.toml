@@ -1,5 +1,6 @@
 [advisories]
-# h2 0.3.27 (RUSTSEC-2026-0258, unbounded empty DATA frames) reaches us only
-# transitively via actix-web and rocket (h2 0.3 is not yet upgraded upstream);
-# patching would break their h2 0.3 API. Accepted until the upstream upgrade.
-ignore = ["RUSTSEC-2026-0258"]
+# v1.0.7 起无需忽略任何漏洞：14 条漏洞与 yanked 依赖均已消除（h2 0.3 随 actix-web 与 rocket
+# 关闭默认 feature 移出依赖图）。仅剩 3 条 unmaintained 警告（chrono / chrono-tz / chrono-tz-build），
+# 由 dev-dependency bee_template 1.2.3 → tera 1.20.1 传递引入，上游无修复版本，
+# 不进入下游运行时依赖；详见 CHANGELOG 1.0.7。
+ignore = []

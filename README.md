@@ -93,7 +93,7 @@ jwt-rust/
 cargo test --all-features
 ```
 
-**134 个用例全部通过**（93 个核心与存储单元测试 + 40 个八框架适配层集成测试 + 1 个文档测试；另有 1 个 rocket 用法示例文档测试标为 `ignored`）。
+**136 个用例全部通过**（95 个核心与存储单元测试 + 40 个八框架适配层集成测试 + 1 个文档测试；另有 1 个 rocket 用法示例文档测试标为 `ignored`）。
 
 - 核心与存储单元测试：配置加载与默认值、错误分级与文案、编解码（含 iss / aud / leeway / 过期）、刷新轮换、黑名单、四种存储驱动的原子写与概率 GC、except 白名单匹配、宠物横幅；安全负路径回归锁（篡改签名 / 算法混淆 / `alg:"none"` / future nbf / 无 exp 登出 / leeway 上限 / PEM 误配 / 存储目录权限）
 - 框架集成测试：逐框架验证「无 token → 401 统一 JSON 体 / 有效 token 放行且 payload 可取 / except 白名单 / 过期令牌 → 401 具体文案 / **已拉黑令牌 → 401**」，并锁定各自的 404、响应头等语义；e-cat 另含 gRPC 拦截器的 metadata 有无 token 两类场景；axum 另含 refresh 误用与 fail_open 双分支端到端
@@ -156,21 +156,21 @@ jwt-rust = { version = "1.0", features = ["axum"] }
 |------|------|
 | （无，默认） | 框架无关内核 + 原生 Rust `Guard` + file 存储 |
 | `axum` | axum 适配（`JwtLayer`，tower Layer） |
-| `actix` | actix-web 适配（`Jwt`，Transform 中间件） |
+| `actix` | actix-web 适配（`Jwt`，Transform 中间件；需 rustc ≥ 1.89） |
 | `rocket` | rocket 适配（`JwtGuard` 请求守卫 + `jwt_unauthorized` catcher） |
 | `poem` | poem 适配（`JwtMiddleware`） |
-| `salvo` | salvo 适配（`JwtHoop`） |
+| `salvo` | salvo 适配（`JwtHoop`；需 rustc ≥ 1.94） |
 | `warp` | warp 适配（`with_jwt` 过滤器 + `JwtRejection`） |
 | `bee-rust` | bee-rust 适配（`JwtFilter`，`bee_router::Filter`） |
 | `ecat` | e-cat HTTP 适配（tower Layer，复用 axum 适配套件） |
 | `ecat-grpc` | e-cat gRPC 拦截器（`JwtInterceptor`，含 `ecat`） |
 | `redis` | Redis 黑名单驱动 |
-| `database` | SQLite 黑名单驱动（rusqlite，bundled） |
+| `database` | SQLite 黑名单驱动（rusqlite，bundled；需 rustc ≥ 1.89） |
 | `memcached` | Memcached 黑名单驱动 |
 
 **构建要求**：`jsonwebtoken` 11.x 固定 `aws_lc_rs` 加密后端（禁止选择存在已知漏洞的 `rust_crypto` 后端），因此构建需要 C 工具链——`cmake` 与 C 编译器 / 汇编器（Linux 下通常是 `build-essential` / `gcc`）。这是加密后端本身的构建依赖，与是否启用框架 feature 无关。
 
-**MSRV**：核心与其余 feature 需 rustc ≥ 1.88（`rust-version = "1.88"`，edition 2024）；`salvo` feature 需 rustc ≥ 1.94。
+**MSRV**：核心与其余 feature 需 rustc ≥ 1.88（`rust-version = "1.88"`，edition 2024）；`actix` 与 `database` feature 需 rustc ≥ 1.89（actix-web 4.25 / rusqlite 0.44 的 MSRV，用于修复依赖安全公告）；`salvo` feature 需 rustc ≥ 1.94。
 
 ## 核心 API
 
@@ -348,7 +348,7 @@ let app = JwtLayer::new(Arc::new(auth)).attach(app);
 
 ### actix-web
 
-**依赖：** `jwt-rust = { version = "1.0", features = ["actix"] }`
+**依赖：** `jwt-rust = { version = "1.0", features = ["actix"] }`（需 rustc ≥ 1.89）
 
 ```rust
 use std::sync::Arc;
@@ -390,6 +390,8 @@ let app = App::new()
 ### rocket
 
 **依赖：** `jwt-rust = { version = "1.0", features = ["rocket"] }`
+
+本库以 `default-features = false` 引入 rocket（关闭其默认 `http2`，避开 hyper 0.14 → h2 0.3 的 RUSTSEC-2026-0258）；应用需要 HTTP/2 时在自己的 rocket 依赖上显式启用 `http2` 即可。
 
 rocket 惯例是「按路由挂守卫」：公开路由不挂 `JwtGuard` 即可，`except` 名单在 rocket 下就是这个语义（挂了守卫的 except 路径会显式报 500 用法错误）。
 
@@ -700,8 +702,8 @@ except = []
 
 - `file`：`{path}/{key}.json`，内容 `{jti, expire_time, created_at}`；原子写（临时文件 + rename）、过期即删、概率 GC、cleanup 回收过期条目与写崩残留的临时文件；非十六进制 `jti` 转成十六进制文件名（杜绝路径穿越）；已存在的目录须**不可被 group/other 写**（否则装配期报 Storage 错误——防共享主机上他人预创建目录后删除/伪造条目），新目录以 0700 创建
 - `redis`：`SETEX` 写入、`EXISTS` 查询；键 = 前缀 + 净化后的 jti；只取 `servers` 首项，未配置则回落 `127.0.0.1:6379`；懒连接（1 秒建连与读写超时——防 SYN 黑洞/半开连接无限阻塞），出错置空下次重建；cleanup 为空实现（Redis 自动过期）
-- `database`：SQLite（rusqlite，bundled 编译）；写入为幂等 upsert（`INSERT … ON CONFLICT(jti) DO UPDATE`）；表名白名单校验（`[A-Za-z_][A-Za-z0-9_]*`）。**局限**：v1 仅 SQLite——单机文件库，非网络数据库；MySQL / PostgreSQL 等实现 `TokenStorage` trait 即可自行接入
-- `memcached`：`set` 写入、读查询；每个 `servers` 条目独立连接池（池大小 4、1 秒连接池预算，读路径并发），按 key 确定性哈希路由——**单台宕机只剔除该台、其余照常服务**（健康节点优先的降级语义；旧版为全有或全无；被剔除服务器承载的键在恢复前不可见），全部不可达才报 Storage；未配置则回落 `127.0.0.1:11211`；>30 天的 TTL 按绝对时间戳写入（协议坑修复）；键规则同 redis；cleanup 为空实现
+- `database`：SQLite（rusqlite 0.44，bundled 编译；需 rustc ≥ 1.89）；写入为幂等 upsert（`INSERT … ON CONFLICT(jti) DO UPDATE`）；表名白名单校验（`[A-Za-z_][A-Za-z0-9_]*`）。**局限**：v1 仅 SQLite——单机文件库，非网络数据库；MySQL / PostgreSQL 等实现 `TokenStorage` trait 即可自行接入
+- `memcached`：`set` 写入、读查询；每个 `servers` 条目独立连接池（池大小 4、1 秒连接池预算，读路径并发），按 key 做 rendezvous（HRW）确定性哈希路由——**单台宕机只剔除该台、其余照常服务**（健康节点优先的降级语义；旧版为全有或全无；剔除一台不会移动其余健康节点承载的键，原本落在该台的键在本实例生命周期内不可见，恢复需重启或重建驱动），全部不可达才报 Storage；未配置则回落 `127.0.0.1:11211`；>30 天的 TTL 按绝对时间戳写入（协议坑修复）；键规则同 redis；cleanup 为空实现
 
 ## 注意事项
 
